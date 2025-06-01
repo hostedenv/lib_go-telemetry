@@ -1,0 +1,15 @@
+# Does not update, it's automatically generated and updated by a hostedenv system
+version: 1
+owner:
+  team: core
+  admin: @cristianocruz
+library:
+  name: lib_go-telemetry
+  technology: go
+  technology_version: 1.24
+  version: v1.0.0
+  depends:
+    - a
+  depended_by:
+    - b
+    - c
