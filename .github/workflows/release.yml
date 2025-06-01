@@ -1,0 +1,211 @@
+name: release-pipeline
+run-name: "release-pipeline for main branch by @${{ github.actor }}"
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout-code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: set-up-go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+
+      - name: run-tests-with-coverage
+        id: test_coverage
+        run: |
+          go test -v -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out > coverage_summary.txt
+          COVERAGE=$(grep total: coverage_summary.txt | awk '{print $3}')
+          echo "COVERAGE=${COVERAGE}" >> $GITHUB_ENV
+          echo "coverage=${COVERAGE}" >> $GITHUB_OUTPUT
+
+      - name: get-latest-release
+        id: latest_release
+        run: |
+          LATEST_RELEASE=$(gh api -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" /repos/${{ github.repository }}/releases/latest | jq -r .tag_name)
+          echo "LATEST_RELEASE=${LATEST_RELEASE}" >> $GITHUB_ENV
+          echo "latest_release=${LATEST_RELEASE}" >> $GITHUB_OUTPUT
+          echo "Latest release: ${LATEST_RELEASE}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: generate-release-version
+        id: release_version
+        run: |
+          # Read version from hosted.yml (library.version field)
+          HOSTED_VERSION=$(grep -E "^\s*version:\s*v[0-9]+\.[0-9]+\.[0-9]+" hosted.yml | grep -A1 "library:" | sed -E 's/.*version:\s*(v[0-9]+\.[0-9]+\.[0-9]+.*)/\1/')
+          echo "Version from hosted.yml: ${HOSTED_VERSION}"
+
+          # Check if it's a pre-release version (has -pre.X suffix)
+          if [[ "${HOSTED_VERSION}" =~ -pre\.[0-9]+ ]]; then
+            echo "Pre-release version detected. Removing pre-release suffix."
+            # Remove the -pre.X suffix to get the release version
+            RELEASE_VERSION=$(echo "${HOSTED_VERSION}" | sed -E 's/(v[0-9]+\.[0-9]+\.[0-9]+)-pre\.[0-9]+/\1/')
+            echo "Release version after removing suffix: ${RELEASE_VERSION}"
+          else
+            echo "Not a pre-release version. Incrementing based on latest GitHub release."
+
+            # Extract version number without 'v' prefix from latest GitHub release
+            CURRENT_VERSION=${LATEST_RELEASE#v}
+
+            # If no release exists yet, start with 0.1.0
+            if [ -z "$CURRENT_VERSION" ] || [ "$CURRENT_VERSION" = "null" ]; then
+              CURRENT_VERSION="0.1.0"
+            fi
+
+            # Split version into components
+            IFS='.' read -r -a VERSION_PARTS <<< "$CURRENT_VERSION"
+            MAJOR="${VERSION_PARTS[0]}"
+            MINOR="${VERSION_PARTS[1]}"
+            PATCH="${VERSION_PARTS[2]}"
+
+            # For releases, we'll use the latest commit message to determine version increment
+            LATEST_COMMIT_MSG=$(git log -1 --pretty=%B)
+
+            # Check for breaking change indicators in the latest commit message
+            if echo "$LATEST_COMMIT_MSG" | grep -E '!|Breaking|MAJOR|Breaking Changes'; then
+              echo "Breaking change detected in commit message. Incrementing MAJOR version."
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+            # Check for feature indicators in the latest commit message
+            elif echo "$LATEST_COMMIT_MSG" | grep -E 'feat:|feature:|new:'; then
+              echo "Feature detected in commit message. Incrementing MINOR version."
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              # For all other commit types, increment patch
+              echo "No major or feature changes detected. Incrementing PATCH version."
+              PATCH=$((PATCH + 1))
+            fi
+
+            # Create release version without pre prefix
+            RELEASE_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "RELEASE_VERSION=${RELEASE_VERSION}" >> $GITHUB_ENV
+          echo "release_version=${RELEASE_VERSION}" >> $GITHUB_OUTPUT
+          echo "Final release version: ${RELEASE_VERSION}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: fetch-commits
+        id: fetch_commits
+        run: |
+          #!/usr/bin/env bash
+          # Get the previous tag
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 --always 2>/dev/null || echo "")
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            # If no previous tag, get all commits
+            COMMITS=$(git log --pretty=format:"- %s (by @%ae)")
+          else
+            # Get commits since the last tag
+            COMMITS=$(git log ${PREVIOUS_TAG}..HEAD --pretty=format:"- %s (by @%ae)")
+          fi
+
+          # Save commits to a file
+          echo "$COMMITS" > commits.txt
+
+          # Create a formatted version for the release body
+          {
+            echo "### Commits in this release:"
+            echo "<br/>"
+            echo "$COMMITS"
+          } > commits_list.md
+          BODY=$(cat commits_list.md)
+          BODY="${BODY//'%'/'%25'}"
+          BODY="${BODY//$'\n'/'<br/>'}"
+          BODY="${BODY//$'\r'/'%0D'}"
+          echo "commits_body=$BODY" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: update-version
+        run: |
+          # Update version in hosted.yml
+          sed -i "s/version: v[0-9]*\.[0-9]*\.[0-9]*.*$/version: ${{ env.RELEASE_VERSION }}/" hosted.yml
+
+      - name: commit-changes
+        run: |
+          # Github setup
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git checkout main
+
+          # Commit and push changes
+          git add hosted.yml
+          git commit -m "Update version to ${{ env.RELEASE_VERSION }} [skip ci]"
+          git push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: create-github-release
+        id: create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_VERSION }}
+          name: "Release ${{ env.RELEASE_VERSION }}"
+          body: |
+            Official release ${{ env.RELEASE_VERSION }}
+
+            Test coverage: ${{ env.COVERAGE }}
+
+            ${{ steps.fetch_commits.outputs.commits_body }}
+          prerelease: false
+          draft: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: retrieve-last-commit-sha
+        id: last-commit-sha
+        run: |
+            echo "SHA=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: update-statuses-on-success
+        if: ${{ success() }}
+        run: |
+          curl --request POST \
+          --url https://api.github.com/repos/${{ github.repository }}/statuses/${{ steps.last-commit-sha.outputs.SHA }} \
+          --header 'authorization: Bearer ${{ env.GITHUB_TOKEN }}' \
+          --header 'content-type: application/json' \
+          --data '{
+            "context": "release success",
+            "state": "success",
+            "description": "release success",
+            "target_url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: update-statuses-on-failure
+        if: ${{ failure() }}
+        run: |
+          curl --request POST \
+          --url https://api.github.com/repos/${{ github.repository }}/statuses/${{ steps.last-commit-sha.outputs.SHA }} \
+          --header 'authorization: Bearer ${{ env.GITHUB_TOKEN }}' \
+          --header 'content-type: application/json' \
+          --data '{
+            "context": "release failed",
+            "state": "failure",
+            "description": "release failed",
+            "target_url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+

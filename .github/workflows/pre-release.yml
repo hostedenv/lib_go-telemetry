@@ -1,0 +1,345 @@
+name: pre-release-pipeline
+run-name: "pre-release-pipeline for PR #${{ github.event.pull_request.number }} by @${{ github.actor }}"
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches:
+      - main
+
+permissions:
+  pull-requests: write
+  contents: write
+  id-token: write
+  statuses: write
+
+jobs:
+  branches-validations:
+    name: branches-validations
+    runs-on: ubuntu-latest
+    outputs:
+      head_branch: ${{ steps.pr_branches.outputs.head_branch }}
+      head_branch_type: ${{ steps.head_branch_type.outputs.head_branch_type }}
+    steps:
+      - name: get-pr-branches
+        id: pr_branches
+        run: |
+          head_branch=$(echo ${{ github.event.pull_request.head.ref }} | sed 's|refs/heads/||')
+          base_branch=$(echo ${{ github.event.pull_request.base.ref }} | sed 's|refs/heads/||')
+          echo "PR #${{ github.event.pull_request.number }} from $head_branch to $base_branch"
+          echo "head_branch=$head_branch" >> $GITHUB_OUTPUT
+          echo "base_branch=$base_branch" >> $GITHUB_OUTPUT
+
+      - name: head-branch-validation
+        run: |
+          echo "Selected head branch is: ${{ steps.pr_branches.outputs.head_branch }}"
+          if [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(feature|refactor|chore|docs|fix|renovate|deps|dependabot)\/ ]]; then
+            echo "${{ steps.pr_branches.outputs.head_branch }} is a valid branch for generate a version"
+          else
+            echo "${{ steps.pr_branches.outputs.head_branch }} is not a valid branch for generate a version"
+            echo "Valid branch formats are: feature/, refactor/, chore/, docs/, fix/, /renovate, /deps or /dependabot"
+            exit 1
+          fi
+
+      - name: base-branch-validation
+        run: |
+          echo "Selected base branch is: ${{ steps.pr_branches.outputs.base_branch }}"
+          if [[ ${{ steps.pr_branches.outputs.base_branch }} =~ ^(main) ]]; then
+            echo "${{ steps.pr_branches.outputs.base_branch }} is a valid branch for generate a version"
+          else
+            echo "${{ steps.pr_branches.outputs.base_branch }} is not a valid branch for generate a version"
+            echo "Only develop branch is a valid base branch"
+            exit 1
+          fi
+
+      - name: get-head-branch-type
+        id: head_branch_type
+        run: |
+          if [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(feature)\/ ]]; then
+            echo "Head Branch Type: feature"
+            echo "head_branch_type=feature" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(refactor)\/ ]]; then
+            echo "Head Branch Type: refactor"
+            echo "head_branch_type=refactor" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(chore)\/ ]]; then
+            echo "Head Branch Type: chore"
+            echo "head_branch_type=chore" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(docs)\/ ]]; then
+            echo "Head Branch Type: docs"
+            echo "head_branch_type=docs" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(fix)\/ ]]; then
+            echo "Head Branch Type: fix"
+            echo "head_branch_type=fix" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(renovate)\/ ]]; then
+            echo "Head Branch Type: deps"
+            echo "head_branch_type=deps" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(dependabot)\/ ]]; then
+            echo "Head Branch Type: deps"
+            echo "head_branch_type=deps" >> $GITHUB_OUTPUT
+          elif [[ ${{ steps.pr_branches.outputs.head_branch }} =~ ^(deps)\/ ]]; then
+            echo "Head Branch Type: deps"
+            echo "head_branch_type=deps" >> $GITHUB_OUTPUT
+          fi
+
+  pre-release:
+    runs-on: ubuntu-latest
+    needs:
+      - branches-validations
+    steps:
+      - name: checkout-code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.branches-validations.outputs.head_branch }}
+
+      - name: add-all-pr-committers-as-assignees
+        run: |
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+          # Get commit authors, remove bots, make unique list
+          AUTHORS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json commits -q ".commits[].authors[].login" | \
+            grep -v '\[bot\]' | sort | uniq)
+          if [[ -n "$AUTHORS" ]]; then
+            for AUTHOR in $AUTHORS; do
+              if [[ "$AUTHOR" != "actions-user" ]]; then
+                gh pr edit "$PR_NUMBER" --add-assignee "$AUTHOR" --repo "$REPO"
+                echo "Assigned: $AUTHOR"
+              fi
+            done
+          else
+            echo "No authors found to assign."
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: add-pr-labels-from-branch-name
+        run: |
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+          LABEL="${{ needs.branches-validations.outputs.head_branch_type }}"
+
+          if [[ -z "$LABEL" ]]; then
+            echo "No branch type detected from branches-validations job. No label added."
+            exit 0
+          fi
+
+          echo "Will label PR #$PR_NUMBER with: $LABEL"
+          gh pr edit "$PR_NUMBER" --add-label "$LABEL" --repo "$REPO"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: set-up-go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+
+      - name: run-tests-with-coverage
+        id: test_coverage
+        run: |
+          go test -v -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out > coverage_summary.txt
+          COVERAGE=$(grep total: coverage_summary.txt | awk '{print $3}')
+          echo "COVERAGE=${COVERAGE}" >> $GITHUB_ENV
+          echo "coverage=${COVERAGE}" >> $GITHUB_OUTPUT
+
+      - name: create-coverage-report-file
+        run: |
+          echo "## Test Coverage Report" > coverage_report.md
+          echo "Total coverage: ${COVERAGE}" >> coverage_report.md
+          echo "" >> coverage_report.md
+          echo '```' >> coverage_report.md
+          cat coverage_summary.txt >> coverage_report.md
+          echo '```' >> coverage_report.md
+
+      - name: comment-pr-with-coverage
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          file-path: coverage_report.md
+          comment-tag: coverage
+
+      - name: get-latest-release
+        id: latest_release
+        run: |
+          LATEST_RELEASE=$(gh api -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" /repos/${{ github.repository }}/releases/latest | jq -r .tag_name)
+          echo "LATEST_RELEASE=${LATEST_RELEASE}" >> $GITHUB_ENV
+          echo "latest_release=${LATEST_RELEASE}" >> $GITHUB_OUTPUT
+          echo "Latest release: ${LATEST_RELEASE}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: generate-prerelease-version
+        id: prerelease_version
+        run: |
+          # Extract version number without 'v' prefix
+          CURRENT_VERSION=${LATEST_RELEASE#v}
+
+          # If no release exists yet, start with 0.1.0
+          if [ -z "$CURRENT_VERSION" ] || [ "$CURRENT_VERSION" = "null" ]; then
+            CURRENT_VERSION="0.1.0"
+          fi
+
+          # Split version into components
+          IFS='.' read -r -a VERSION_PARTS <<< "$CURRENT_VERSION"
+          MAJOR="${VERSION_PARTS[0]}"
+          MINOR="${VERSION_PARTS[1]}"
+          PATCH="${VERSION_PARTS[2]}"
+
+          # Check if any commit has breaking change indicators
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+
+          # Fetch commit messages from the PR
+          COMMIT_MESSAGES=$(gh pr view $PR_NUMBER --repo $REPO --json commits -q '.commits[].messageHeadline')
+
+          # Check for breaking change indicators in commit messages
+          if echo "$COMMIT_MESSAGES" | grep -E '!|Breaking|MAJOR|Breaking Changes'; then
+            echo "Breaking change detected in commit messages. Incrementing MAJOR version."
+            MAJOR=$((MAJOR + 1))
+            MINOR=0
+            PATCH=0
+          # If it's a feature branch, increment minor if first run, otherwise patch
+          elif [[ "${{ needs.branches-validations.outputs.head_branch_type }}" == "feature" ]]; then
+            if [[ "${GITHUB_RUN_NUMBER}" == "1" ]]; then
+              echo "Feature branch with first run. Incrementing MINOR version."
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              echo "Feature branch with subsequent run. Incrementing PATCH version."
+              PATCH=$((PATCH + 1))
+            fi
+          else
+            # For all other branch types, increment patch
+            echo "Non-feature branch. Incrementing PATCH version."
+            PATCH=$((PATCH + 1))
+          fi
+
+          # Always use GITHUB_RUN_NUMBER with -pre prefix for prerelease
+          PRERELEASE_VERSION="v${MAJOR}.${MINOR}.${PATCH}-pre.${GITHUB_RUN_NUMBER}"
+          echo "PRERELEASE_VERSION=${PRERELEASE_VERSION}" >> $GITHUB_ENV
+          echo "prerelease_version=${PRERELEASE_VERSION}" >> $GITHUB_OUTPUT
+          echo "Prerelease version: ${PRERELEASE_VERSION}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: fetch-pr-commits
+        id: fetch_commits
+        run: |
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+
+          # Fetch commits from the PR
+          COMMITS=$(gh pr view $PR_NUMBER --repo $REPO --json commits -q '.commits[] | "- " + (.messageHeadline | rtrimstr("\n")) + " (by @" + (.authors[0].login) + ")"')
+
+          # Save commits to a file for use in both release and PR comment
+          echo "$COMMITS" > pr_commits.txt
+
+          # Create a formatted version for the release body
+          {
+            echo "### Commits in this PR:"
+            echo "<br/>"
+            echo "$COMMITS"
+          } > commits_list.md
+          BODY=$(cat commits_list.md)
+          BODY="${BODY//'%'/'%25'}"
+          BODY="${BODY//$'\n'/'<br/>'}"
+          BODY="${BODY//$'\r'/'%0D'}"
+          echo "commits_body=$BODY" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: update-version
+        run: |
+          # Update version in hosted.yml
+          sed -i "s/version: v[0-9]*\.[0-9]*\.[0-9]*.*$/version: ${{ env.PRERELEASE_VERSION }}/" hosted.yml
+
+      - name: commit-changes
+        run: |
+          # Github setup
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git checkout ${{ needs.branches-validations.outputs.head_branch }}
+          
+          # Commit and push changes
+          git add hosted.yml
+          git commit -m "Update version to ${{ env.PRERELEASE_VERSION }} [skip ci]"
+          git push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: create-github-release
+        id: create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PRERELEASE_VERSION }}
+          name: "Pre-release ${{ env.PRERELEASE_VERSION }}"
+          body: |
+            Pre-release version for PR #${{ github.event.pull_request.number }}
+
+            Changes: ${{ github.event.pull_request.html_url }}
+
+            Test coverage: ${{ env.COVERAGE }}
+
+            ${{ steps.fetch_commits.outputs.commits_body }}
+          prerelease: true
+          draft: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: create-release-comment-file
+        run: |
+          {
+            echo "## 🚀 Pre-release Created: ${{ env.PRERELEASE_VERSION }}"
+            echo ""
+            echo "A pre-release has been created for this PR with the following details:"
+            echo ""
+            echo "- **Version:** ${{ env.PRERELEASE_VERSION }}"
+            echo "- **Release URL:** https://github.com/${{ github.repository }}/releases/tag/${{ env.PRERELEASE_VERSION }}"
+            echo "- **Test Coverage:** ${{ env.COVERAGE }}"
+            echo ""
+            echo "### Commits included in this release:"
+            cat pr_commits.txt
+          } > release_comment.md
+
+      - name: comment-pr-with-release-info
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          file-path: release_comment.md
+          comment-tag: release
+
+      - name: retrieve-last-commit-sha
+        id: last-commit-sha
+        run: |
+            echo "SHA=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: update-statuses-on-success
+        if: ${{ success() }}
+        run: |
+          curl --request POST \
+          --url https://api.github.com/repos/${{ github.repository }}/statuses/${{ steps.last-commit-sha.outputs.SHA }} \
+          --header 'authorization: Bearer ${{ env.GITHUB_TOKEN }}' \
+          --header 'content-type: application/json' \
+          --data '{
+            "context": "pre-release success",
+            "state": "success",
+            "description": "pre-release success",
+            "target_url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: update-statuses-on-failure
+        if: ${{ failure() }}
+        run: |
+          curl --request POST \
+          --url https://api.github.com/repos/${{ github.repository }}/statuses/${{ steps.last-commit-sha.outputs.SHA }} \
+          --header 'authorization: Bearer ${{ env.GITHUB_TOKEN }}' \
+          --header 'content-type: application/json' \
+          --data '{
+            "context": "pre-release failed",
+            "state": "failure",
+            "description":"pre-release failed",
+            "target_url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
