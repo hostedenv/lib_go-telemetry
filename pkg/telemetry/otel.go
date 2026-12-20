@@ -66,6 +66,9 @@ func (o Otel) handleErr(ctx context.Context, err error) error {
 func (o Otel) Shutdown(ctx context.Context) error {
 	var err error
 	for _, fn := range []func(context.Context) error{o.shutdownTracer, o.shutdownMeter, o.shutdownLogger} {
+		if fn == nil {
+			continue
+		}
 		err = errors.Join(err, fn(ctx))
 	}
 	return err
